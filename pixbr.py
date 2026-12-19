@@ -1,174 +1,202 @@
-"""Parser, validador e gerador de Pix BR Code (padrão EMVCo / BCB).
+"""Pix BR Code (EMV QR) parser, validator and generator.
 
-Projeto criado para o Code Olympics. Sem dependências externas:
-usa apenas a biblioteca padrão do Python 3.
-
-Um BR Code é uma sequência de campos TLV (Type-Length-Value):
-cada campo tem um ID de 2 dígitos, um tamanho de 2 dígitos e o valor.
-O último campo (63) é o CRC16-CCITT calculado sobre todo o payload,
-incluindo o literal "6304".
-
-Divulgação de uso de IA: este código foi escrito com auxílio de
-inteligência artificial (Muse), a pedido do autor do repositório.
-Revise antes de usar em produção.
+Precision-lane project: correctness under hostile input.
+Standard library only. No network, no floats for money (Decimal).
 """
-
 from __future__ import annotations
 
+import argparse
 import re
+import sys
 import unicodedata
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
-GUI_PIX = "br.gov.bcb.pix"
-MOEDA_BRL = "986"  # ISO 4217 numérico do real
-PAIS_BR = "BR"
-_TXID_RE = re.compile(r"^[A-Za-z0-9]{1,25}$")
+GUI = "br.gov.bcb.pix"
+TXID_RE = re.compile(r"^[A-Za-z0-9]{1,25}$")
+AMOUNT_RE = re.compile(r"^(0|[1-9]\d{0,12})(\.\d{1,2})?$")
 
 
-def crc16_ccitt(payload: str) -> str:
-    """Calcula o CRC16-CCITT (polinômio 0x1021, inicial 0xFFFF).
+class PixError(ValueError):
+    """Raised for any malformed payload; message names the failing field."""
 
-    Retorna 4 caracteres hexadecimais maiúsculos, como exige o BR Code.
-    """
+
+def crc16(data: bytes) -> int:
     crc = 0xFFFF
-    for byte in payload.encode("utf-8"):
+    for byte in data:
         crc ^= byte << 8
         for _ in range(8):
             crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return format(crc, "04X")
+    return crc
 
 
-def _tlv(campo_id: str, valor: str) -> str:
-    if len(valor) > 99:
-        raise ValueError(f"Campo {campo_id} excede 99 caracteres")
-    return f"{campo_id}{len(valor):02d}{valor}"
+def _tlv(tag: str, value: str) -> str:
+    if len(value) > 99:
+        raise PixError(f"field {tag}: value longer than 99 chars")
+    return f"{tag}{len(value):02d}{value}"
 
 
-def _parse_tlv(payload: str) -> dict[str, str]:
-    """Divide um payload TLV em um dicionário {id: valor}."""
-    campos: dict[str, str] = {}
-    pos = 0
-    while pos < len(payload):
-        if pos + 4 > len(payload):
-            raise ValueError("Payload truncado: cabeçalho TLV incompleto")
-        campo_id = payload[pos:pos + 2]
-        tamanho_txt = payload[pos + 2:pos + 4]
-        if not campo_id.isdigit() or not tamanho_txt.isdigit():
-            raise ValueError(f"Cabeçalho TLV inválido na posição {pos}")
-        tamanho = int(tamanho_txt)
-        inicio = pos + 4
-        fim = inicio + tamanho
-        if fim > len(payload):
-            raise ValueError(f"Campo {campo_id} declara {tamanho} caracteres, "
-                             "mas o payload termina antes")
-        campos[campo_id] = payload[inicio:fim]
-        pos = fim
-    return campos
+def _parse_tlv(s: str, ctx: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    i = 0
+    while i < len(s):
+        if i + 4 > len(s):
+            raise PixError(f"{ctx}: truncated tag/length at offset {i}")
+        tag, ln = s[i:i + 2], s[i + 2:i + 4]
+        if not tag.isdigit():
+            raise PixError(f"{ctx}: non-numeric tag {tag!r} at offset {i}")
+        if not ln.isdigit():
+            raise PixError(f"{ctx}: non-numeric length {ln!r} for tag {tag}")
+        n = int(ln)
+        start, end = i + 4, i + 4 + n
+        if end > len(s):
+            raise PixError(f"{ctx}: tag {tag} length {n} overruns payload")
+        if tag in out:
+            raise PixError(f"{ctx}: duplicate tag {tag}")
+        out[tag] = s[start:end]
+        i = end
+    return out
 
 
-def _normalizar(texto: str, limite: int) -> str:
-    """Remove acentos, converte para maiúsculas e trunca no limite."""
-    sem_acento = unicodedata.normalize("NFKD", texto)
-    ascii_txt = sem_acento.encode("ascii", "ignore").decode("ascii")
-    return ascii_txt.strip().upper()[:limite]
+@dataclass
+class PixPayload:
+    key: str
+    name: str
+    city: str
+    amount: Decimal | None = None
+    txid: str = "***"
+    description: str | None = None
+    dynamic_url: str | None = None
+    extra: dict[str, str] = field(default_factory=dict)
 
 
-def generate_pixbr(chave: str, nome: str, cidade: str,
-                   valor: str | float | Decimal | None = None,
-                   txid: str = "***", descricao: str | None = None) -> str:
-    """Gera um Pix BR Code estático (copia e cola).
+def parse(payload: str) -> PixPayload:
+    if not isinstance(payload, str) or not payload:
+        raise PixError("payload: empty")
+    if payload != payload.strip():
+        raise PixError("payload: leading/trailing whitespace")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in payload):
+        raise PixError("payload: control characters")
+    # CRC field must be the final 8 chars: 63 04 XXXX
+    if len(payload) < 8 or payload[-8:-4] != "6304":
+        raise PixError("field 63: CRC field missing or not last")
+    given = payload[-4:]
+    if not re.fullmatch(r"[0-9A-Fa-f]{4}", given):
+        raise PixError("field 63: CRC is not 4 hex digits")
+    expected = f"{crc16(payload[:-4].encode('utf-8')):04X}"
+    if given.upper() != expected:
+        raise PixError(f"field 63: CRC mismatch (got {given.upper()}, want {expected})")
 
-    Args:
-        chave: chave Pix do recebedor (e-mail, telefone, CPF/CNPJ ou aleatória).
-        nome: nome do recebedor (máx. 25 caracteres após normalização).
-        cidade: cidade do recebedor (máx. 15 caracteres após normalização).
-        valor: valor da cobrança em reais; None gera código sem valor fixo.
-        txid: identificador da transação (1-25 alfanuméricos) ou "***".
-        descricao: descrição opcional exibida ao pagador.
+    f = _parse_tlv(payload, "payload")
+    for req in ("00", "26", "52", "53", "58", "59", "60", "63"):
+        if req not in f:
+            raise PixError(f"field {req}: required field missing")
+    if f["00"] != "01":
+        raise PixError("field 00: payload format indicator must be '01'")
+    if f.get("01") not in (None, "11", "12"):
+        raise PixError("field 01: point of initiation must be 11 or 12")
+    if f["53"] != "986":
+        raise PixError("field 53: currency must be 986 (BRL)")
+    if f["58"] != "BR":
+        raise PixError("field 58: country must be BR")
+    if not f["52"].isdigit() or len(f["52"]) != 4:
+        raise PixError("field 52: merchant category must be 4 digits")
+    name, city = f["59"], f["60"]
+    if not (1 <= len(name) <= 25):
+        raise PixError("field 59: name must be 1-25 chars")
+    if not (1 <= len(city) <= 15):
+        raise PixError("field 60: city must be 1-15 chars")
 
-    Returns:
-        A string completa do BR Code, já com o CRC16 no final.
-    """
-    chave = chave.strip()
-    if not chave:
-        raise ValueError("A chave Pix não pode ser vazia")
-    if txid != "***" and not _TXID_RE.match(txid):
-        raise ValueError("txid deve ter 1-25 caracteres alfanuméricos ou ser '***'")
+    mai = _parse_tlv(f["26"], "field 26")
+    if mai.get("00", "").lower() != GUI:
+        raise PixError("field 26/00: GUI must be br.gov.bcb.pix")
+    key, url = mai.get("01"), mai.get("25")
+    if bool(key) == bool(url):
+        raise PixError("field 26: exactly one of Pix key (01) or dynamic URL (25)")
+    if url is not None and (len(url) > 77 or "://" in url):
+        raise PixError("field 26/25: dynamic URL must omit scheme, max 77 chars")
 
-    conta = _tlv("00", GUI_PIX) + _tlv("01", chave)
-    if descricao:
-        conta += _tlv("02", descricao.strip()[:50])
-
-    payload = _tlv("00", "01")            # Payload Format Indicator
-    payload += _tlv("26", conta)          # Merchant Account Information (Pix)
-    payload += _tlv("52", "0000")        # Merchant Category Code
-    payload += _tlv("53", MOEDA_BRL)      # Moeda: real (986)
-    if valor is not None:
+    amount = None
+    if "54" in f:
+        if not AMOUNT_RE.match(f["54"]):
+            raise PixError(f"field 54: invalid amount {f['54']!r}")
         try:
-            valor_dec = Decimal(str(valor)).quantize(Decimal("0.01"))
-        except InvalidOperation as exc:
-            raise ValueError(f"Valor inválido: {valor!r}") from exc
-        if valor_dec <= 0:
-            raise ValueError("O valor deve ser maior que zero")
-        payload += _tlv("54", format(valor_dec, ".2f"))
-    payload += _tlv("58", PAIS_BR)        # País
-    payload += _tlv("59", _normalizar(nome, 25))
-    payload += _tlv("60", _normalizar(cidade, 15))
-    payload += _tlv("62", _tlv("05", txid))  # Additional Data / txid
-    payload += "6304"                     # CRC16 entra no próprio cálculo
-    return payload + crc16_ccitt(payload)
+            amount = Decimal(f["54"])
+        except InvalidOperation:
+            raise PixError(f"field 54: invalid amount {f['54']!r}") from None
+        if amount <= 0:
+            raise PixError("field 54: amount must be positive")
+
+    txid = "***"
+    if "62" in f:
+        add = _parse_tlv(f["62"], "field 62")
+        txid = add.get("05", "***")
+        if txid != "***" and not TXID_RE.match(txid):
+            raise PixError("field 62/05: txid must be 1-25 alphanumeric chars")
+
+    known = {"00", "01", "26", "52", "53", "54", "58", "59", "60", "62", "63"}
+    return PixPayload(key=key or "", name=name, city=city, amount=amount,
+                      txid=txid, description=mai.get("02"), dynamic_url=url,
+                      extra={k: v for k, v in f.items() if k not in known})
 
 
-def parse_pixbr(payload: str) -> dict:
-    """Faz o parse de um BR Code e devolve os campos nomeados.
-
-    Levanta ValueError se o payload estiver malformado. Não confere o
-    CRC: para isso, use validate_pixbr().
-    """
-    if not isinstance(payload, str) or not payload.strip():
-        raise ValueError("Payload vazio")
-    payload = payload.strip()
-    campos = _parse_tlv(payload)
-    conta = _parse_tlv(campos.get("26", "")) if "26" in campos else {}
-    adicional = _parse_tlv(campos.get("62", "")) if "62" in campos else {}
-    valor_txt = campos.get("54")
-    return {
-        "payload_format": campos.get("00"),
-        "gui": conta.get("00"),
-        "chave": conta.get("01"),
-        "descricao": conta.get("02"),
-        "mcc": campos.get("52"),
-        "moeda": campos.get("53"),
-        "valor": Decimal(valor_txt) if valor_txt else None,
-        "pais": campos.get("58"),
-        "nome": campos.get("59"),
-        "cidade": campos.get("60"),
-        "txid": adicional.get("05"),
-        "crc": campos.get("63"),
-        "campos": campos,
-    }
+def _normalize(s: str, limit: int, what: str) -> str:
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"[^A-Za-z0-9 ]", "", s).strip().upper()
+    s = re.sub(r" +", " ", s)
+    if not s:
+        raise PixError(f"{what}: empty after normalization")
+    return s[:limit].rstrip()
 
 
-def validate_pixbr(payload: str) -> bool:
-    """Retorna True se o BR Code for um Pix válido.
+def generate(key: str, name: str, city: str, amount: str | Decimal | None = None,
+             txid: str = "***", description: str | None = None) -> str:
+    if not key or len(key) > 77 or any(c.isspace() for c in key):
+        raise PixError("key: must be 1-77 chars without whitespace")
+    if txid != "***" and not TXID_RE.match(txid):
+        raise PixError("txid: must be 1-25 alphanumeric chars or ***")
+    mai = _tlv("00", GUI) + _tlv("01", key)
+    if description:
+        mai += _tlv("02", description[:72])
+    parts = [_tlv("00", "01"), _tlv("26", mai), _tlv("52", "0000"),
+             _tlv("53", "986")]
+    if amount is not None:
+        try:
+            amt = Decimal(str(amount))
+        except InvalidOperation:
+            raise PixError(f"amount: invalid {amount!r}") from None
+        if not amt.is_finite() or amt <= 0 or amt != amt.quantize(Decimal("0.01")):
+            raise PixError("amount: must be positive with at most 2 decimals")
+        parts.append(_tlv("54", f"{amt:.2f}"))
+    parts += [_tlv("58", "BR"), _tlv("59", _normalize(name, 25, "name")),
+              _tlv("60", _normalize(city, 15, "city")),
+              _tlv("62", _tlv("05", txid))]
+    body = "".join(parts) + "6304"
+    return body + f"{crc16(body.encode('utf-8')):04X}"
 
-    Confere: estrutura TLV, campos obrigatórios, GUI do Pix,
-    moeda 986 (BRL), país BR e o CRC16 final.
-    """
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="pixbr", description="Parse/validate/generate Pix BR Code payloads")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    q = sub.add_parser("parse"); q.add_argument("payload")
+    g = sub.add_parser("generate")
+    g.add_argument("--key", required=True); g.add_argument("--name", required=True)
+    g.add_argument("--city", required=True); g.add_argument("--amount")
+    g.add_argument("--txid", default="***"); g.add_argument("--description")
+    a = p.parse_args(argv)
     try:
-        dados = parse_pixbr(payload)
-    except (ValueError, InvalidOperation):
-        return False
-    if dados["payload_format"] != "01":
-        return False
-    if dados["gui"] != GUI_PIX or not dados["chave"]:
-        return False
-    if dados["moeda"] != MOEDA_BRL or dados["pais"] != PAIS_BR:
-        return False
-    if not dados["nome"] or not dados["cidade"] or not dados["crc"]:
-        return False
-    corpo = payload.strip()[:-4]  # tudo, exceto os 4 dígitos do CRC
-    return crc16_ccitt(corpo) == dados["crc"].upper()
+        if a.cmd == "parse":
+            r = parse(a.payload)
+            print(f"key={r.key or r.dynamic_url} name={r.name} city={r.city} "
+                  f"amount={r.amount} txid={r.txid}")
+        else:
+            print(generate(a.key, a.name, a.city, a.amount, a.txid, a.description))
+    except PixError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
-__all__ = ["crc16_ccitt", "generate_pixbr", "parse_pixbr", "validate_pixbr"]
+if __name__ == "__main__":
+    raise SystemExit(main())
